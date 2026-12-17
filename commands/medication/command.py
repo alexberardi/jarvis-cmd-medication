@@ -44,6 +44,12 @@ from medication_shared.schedule_util import (
     recurrence_applies,
 )
 
+# Board tiles with row buttons came with SDK 0.27.0; on an older node the command offers no tile.
+try:
+    from jarvis_command_sdk import BoardTile, ListTile, TileButton, TileRow
+except ImportError:  # pragma: no cover - older SDK
+    BoardTile = None
+
 try:
     from jarvis_log_client import JarvisLogger
 except ImportError:  # unit tests / non-node contexts
@@ -579,6 +585,56 @@ class MedicationCommand(IJarvisCommand):
         covered = store.coverage_for(med, now.date())
         return any(t not in covered for t in canon_slots(med.get("dose_times")))
 
+    # ── Board tile (jarvis-server docs/PACKAGE-TILES.md) ──────────────────
+
+    @property
+    def board_tiles(self) -> list:
+        if BoardTile is None or "buttons" not in getattr(TileRow, "__dataclass_fields__", {}):
+            return []
+        sample = [("Lisinopril", "10 mg", "08:00", True), ("Rimadyl (Biscuit)", "75 mg", "08:00", True),
+                  ("Vitamin D", "2000 IU", "12:30", False), ("Metformin", "500 mg", "19:00", False)]
+        return [BoardTile(
+            id="due",
+            title="Medications due",
+            shape="list",
+            description="Doses still to give today, yours and the household's, with a Given button once due",
+            scope="personal",  # each viewer sees their own meds plus the household's
+            refresh_seconds=600,
+            preview=ListTile(rows=[
+                self._due_row({"id": f"sample-{i}", "name": n, "dose": d}, slot, "2026-12-16", open_)
+                for i, (n, d, slot, open_) in enumerate(sample)
+            ], empty="No doses left today"),
+        )]
+
+    def tile_data(self, tile_id: str, params: dict[str, Any], request_info: RequestInformation):
+        if tile_id != "due":
+            raise ValueError(f"Unknown tile {tile_id!r}")
+        viewer = request_info.user_id if request_info is not None else None
+        return self._due_tile(MedicationStore(), viewer, datetime.now().astimezone())
+
+    def _due_tile(self, store: MedicationStore, viewer: int | None, now: datetime):
+        """Today's uncovered doses, earliest first; coverage as _run_status computes it."""
+        due: list[tuple[str, dict, bool]] = []
+        for med in store.list_medications(viewer):
+            if not recurrence_applies(med.get("recurrence", "daily"), now.date()):
+                continue
+            covered = store.coverage_for(med, now.date())
+            open_slots = set(eligible_slots(med.get("dose_times"), now))
+            due += [(t, med, t in open_slots) for t in canon_slots(med.get("dose_times")) if t not in covered]
+        due.sort(key=lambda d: d[0])
+        today = now.strftime("%Y-%m-%d")
+        return ListTile(rows=[self._due_row(med, slot, today, open_) for slot, med, open_ in due],
+                        empty="No doses left today")
+
+    @staticmethod
+    def _due_row(med: dict, slot: str, today: str, window_open: bool):
+        when = _spoken_time(datetime.strptime(slot, "%H:%M"))
+        # Only once the dose's window opens: log_dose never reaches forward to a future slot.
+        buttons = [TileButton(id=f"given-{med['id']}-{slot}", label="Given", callback="mark_administered",
+                              data={"med_id": med["id"], "dose_time": slot, "date": today})] if window_open else []
+        dose = med.get("dose")
+        return TileRow(med["name"], f"{dose} · {when}" if dose else when, "pill", buttons=buttons)
+
     @callback("mark_administered")
     def mark_administered(self, data: dict, request_info: RequestInformation) -> CommandResponse:
         """Tap handler for the 'Mark administered' button on a reminder push.
@@ -624,6 +680,8 @@ class MedicationCommand(IJarvisCommand):
             msg = self._already_recorded_message(store, med, now)
         else:
             msg = f"Marked {med['name']} as administered{self._credited_suffix(med, recorded, now)}."
+            if hasattr(self, "tiles_changed"):  # SDK 0.28.0: the due tile drops the dose
+                self.tiles_changed()
         return CommandResponse.final_response(
             context_data={
                 "message": msg, "med_id": med["id"], "recorded": recorded is not None,
